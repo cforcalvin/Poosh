@@ -13,11 +13,18 @@ A lightweight macOS image previewer for Finder — Quick Look–style browsing w
 - **Pinch to zoom** and two-finger pan while zoomed (image stays edged to the viewport)
 - **⌘+/−/0** or double-tap to zoom in, out, or reset
 - Freeform **crop** with edge + corner handles, and fine **straighten** while cropping
-- **Color adjust** (eyedropper) — pick a hue on the image, then shift hue and saturation in a soft band
+- **Color adjust** (eyedropper) — pick hues on the image and stack multiple soft-band hue/saturation edits
+- **Copy / paste edits** between images from the top-right toolbar
 - **Black & white** toggle (**B**); **crop** with **C**
 - Fast tone curve editing in a floating HUD
 - Rotate left / right before saving
 - Supports JPEG, PNG, HEIC, and WebP
+
+## What's new in 1.6.0
+
+- **Stacked color adjusts** — pick a color, tweak it, then pick another; bands accumulate instead of replacing
+- **Color reset** — clear all hue/saturation bands from the color-adjust bar
+- **Copy / paste edits** — transfer curve, crop, rotate, straighten, B&W, and hue stack between images
 
 ## What's new in 1.5.0
 
