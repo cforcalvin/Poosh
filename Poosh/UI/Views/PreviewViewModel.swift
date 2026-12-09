@@ -33,12 +33,10 @@ final class PreviewViewModel: ObservableObject {
   @Published var isColorAdjusting = false
   /// True while waiting for the user to click a color on the image.
   @Published private(set) var isEyedropping = false
-  /// Center of the soft hue band (0…360). `nil` until sampled / loaded.
-  @Published private(set) var hueCenterDegrees: Double?
-  /// Live hue shift for the soft band (−180…180).
-  @Published private(set) var hueShiftDegrees: Double = 0
-  /// Saturation change for the soft band (−1…1).
-  @Published private(set) var hueSaturationAmount: Double = 0
+  /// Stacked soft hue bands (applied in order).
+  @Published private(set) var hueBands: [EditRecipe.HueBand] = []
+  /// Band currently edited by the color-adjust sliders.
+  @Published private(set) var activeHueBandIndex: Int?
   /// Live zoom/pan for the editable image preview (Quick Look–style).
   @Published private(set) var imageScale: CGFloat = 1
   @Published private(set) var imageOffset: CGSize = .zero
@@ -62,15 +60,11 @@ final class PreviewViewModel: ObservableObject {
   private var baselineCrop: EditRecipe.CropRect?
   private var baselineBlackAndWhite = false
   private var baselineStraightenDegrees: Double = 0
-  private var baselineHueCenterDegrees: Double?
-  private var baselineHueShiftDegrees: Double = 0
-  private var baselineHueSaturationAmount: Double = 0
+  private var baselineHueBands: [EditRecipe.HueBand] = []
   /// Straighten angle when the current crop session started (restored on Cancel).
   private var straightenDegreesAtCropStart: Double = 0
-  /// Hue state when the current color-adjust session started (restored on Cancel).
-  private var hueCenterAtColorAdjustStart: Double?
-  private var hueShiftAtColorAdjustStart: Double = 0
-  private var hueSaturationAtColorAdjustStart: Double = 0
+  /// Hue stack when the current color-adjust session started (restored on Cancel).
+  private var hueBandsAtColorAdjustStart: [EditRecipe.HueBand] = []
   private var cancellables = Set<AnyCancellable>()
   private var processingGeneration = 0
   private var loadGeneration = 0
@@ -80,6 +74,30 @@ final class PreviewViewModel: ObservableObject {
   /// True when first paint already applied recipe edits (crop/rotate/curve) to `processedImage`.
   private var displayAlreadyHasRecipeEdits = false
 
+  /// Active band center (0…360), or `nil` until sampled.
+  var hueCenterDegrees: Double? {
+    activeHueBand?.centerDegrees
+  }
+
+  /// Active band hue shift (−180…180).
+  var hueShiftDegrees: Double {
+    activeHueBand?.shiftDegrees ?? 0
+  }
+
+  /// Active band saturation change (−1…1).
+  var hueSaturationAmount: Double {
+    activeHueBand?.saturationAmount ?? 0
+  }
+
+  var activeHueBandCount: Int {
+    EditRecipe.HueBand.activeOnly(hueBands).count
+  }
+
+  private var activeHueBand: EditRecipe.HueBand? {
+    guard let idx = activeHueBandIndex, hueBands.indices.contains(idx) else { return nil }
+    return hueBands[idx]
+  }
+
   var hasUnsavedChanges: Bool {
     guard contentMode == .editableImage else { return false }
     return hasCurveChanges
@@ -87,15 +105,12 @@ final class PreviewViewModel: ObservableObject {
       || !Self.cropsEqual(cropRect, baselineCrop)
       || isBlackAndWhite != baselineBlackAndWhite
       || abs(straightenDegrees - baselineStraightenDegrees) > 0.01
-      || !Self.huesEqual(hueCenterDegrees, baselineHueCenterDegrees)
-      || abs(hueShiftDegrees - baselineHueShiftDegrees) > 0.5
-      || abs(hueSaturationAmount - baselineHueSaturationAmount) > 0.01
+      || !EditRecipe.HueBand.equal(hueBands, baselineHueBands)
   }
 
-  /// Soft band is active when a center is set and hue or sat differs from identity.
+  /// Soft bands with a non-identity hue or sat change.
   private var hasHueEdit: Bool {
-    guard hueCenterDegrees != nil else { return false }
-    return abs(hueShiftDegrees) > 0.5 || abs(hueSaturationAmount) > 0.01
+    hueBands.contains(where: \.isActive)
   }
 
   private var hasCurveChanges: Bool {
@@ -230,12 +245,9 @@ final class PreviewViewModel: ObservableObject {
     baselineBlackAndWhite = false
     straightenDegrees = 0
     baselineStraightenDegrees = 0
-    hueCenterDegrees = nil
-    baselineHueCenterDegrees = nil
-    hueShiftDegrees = 0
-    baselineHueShiftDegrees = 0
-    hueSaturationAmount = 0
-    baselineHueSaturationAmount = 0
+    hueBands = []
+    baselineHueBands = []
+    activeHueBandIndex = nil
     displayAlreadyHasRecipeEdits = false
     resetImageZoom()
 
@@ -321,9 +333,7 @@ final class PreviewViewModel: ObservableObject {
         self.displayAlreadyHasRecipeEdits,
         self.straightenDegrees,
         self.isBlackAndWhite,
-        self.hueCenterDegrees,
-        self.hueShiftDegrees,
-        self.hueSaturationAmount
+        self.hueBands
       )
     }
     let turns = snapshot.1
@@ -332,16 +342,14 @@ final class PreviewViewModel: ObservableObject {
     let alreadyEdited = snapshot.3
     let straighten = snapshot.4
     let mono = snapshot.5
-    let hueCenter = snapshot.6
-    let hueShift = snapshot.7
-    let hueSat = snapshot.8
+    let bands = snapshot.6
     let needsEditPass =
       turns != 0
       || !Self.isIdentityCurve(curvePoints)
       || (crop != nil && !(crop?.isIdentity ?? true))
       || mono
       || abs(straighten) > 0.01
-      || (hueCenter != nil && (abs(hueShift) > 0.5 || abs(hueSat) > 0.01))
+      || bands.contains(where: \.isActive)
     let processor = self.processor
 
     if display == nil {
@@ -371,9 +379,7 @@ final class PreviewViewModel: ObservableObject {
           cropRect: crop,
           straightenDegrees: straighten,
           isBlackAndWhite: mono,
-          hueCenterDegrees: hueCenter,
-          hueShiftDegrees: hueShift,
-          hueSaturationAmount: hueSat
+          hueBands: bands
         )
       }
       self.scheduleIdleUpgrade(for: source, master: master, generation: generation)
@@ -445,9 +451,7 @@ final class PreviewViewModel: ObservableObject {
       cropRect: cropRect,
       straightenDegrees: straightenDegrees,
       isBlackAndWhite: isBlackAndWhite,
-      hueCenterDegrees: hueCenterDegrees,
-      hueShiftDegrees: hueShiftDegrees,
-      hueSaturationAmount: hueSaturationAmount
+      hueBands: hueBands
     ) else {
       return false
     }
@@ -464,9 +468,7 @@ final class PreviewViewModel: ObservableObject {
     let crop = cropRect
     let straighten = straightenDegrees
     let mono = isBlackAndWhite
-    let hueCenter = hueCenterDegrees
-    let hueShift = hueShiftDegrees
-    let hueSat = hueSaturationAmount
+    let bands = hueBands
     let generation = loadGeneration
     let processor = self.processor
     Task.detached(priority: .userInitiated) {
@@ -477,9 +479,7 @@ final class PreviewViewModel: ObservableObject {
         cropRect: crop,
         straightenDegrees: straighten,
         isBlackAndWhite: mono,
-        hueCenterDegrees: hueCenter,
-        hueShiftDegrees: hueShift,
-        hueSaturationAmount: hueSat
+        hueBands: bands
       )
       await MainActor.run {
         guard self.loadGeneration == generation else { return }
@@ -603,15 +603,19 @@ final class PreviewViewModel: ObservableObject {
   func beginColorAdjusting() {
     guard contentMode == .editableImage, !isCropping else { return }
     if isColorAdjusting {
-      // Re-enter pick mode to sample a new center.
+      // Re-enter pick mode to sample / stack another color.
       isEyedropping = true
       return
     }
-    hueCenterAtColorAdjustStart = hueCenterDegrees
-    hueShiftAtColorAdjustStart = hueShiftDegrees
-    hueSaturationAtColorAdjustStart = hueSaturationAmount
+    hueBandsAtColorAdjustStart = hueBands
     isColorAdjusting = true
-    isEyedropping = hueCenterDegrees == nil
+    if hueBands.isEmpty {
+      activeHueBandIndex = nil
+      isEyedropping = true
+    } else {
+      activeHueBandIndex = hueBands.count - 1
+      isEyedropping = false
+    }
     resetImageZoom()
   }
 
@@ -620,9 +624,8 @@ final class PreviewViewModel: ObservableObject {
     guard isColorAdjusting else { return false }
     isColorAdjusting = false
     isEyedropping = false
-    hueCenterDegrees = hueCenterAtColorAdjustStart
-    hueShiftDegrees = hueShiftAtColorAdjustStart
-    hueSaturationAmount = hueSaturationAtColorAdjustStart
+    hueBands = hueBandsAtColorAdjustStart
+    activeHueBandIndex = hueBands.isEmpty ? nil : hueBands.count - 1
     reprocessCurrentEdits()
     return true
   }
@@ -631,41 +634,113 @@ final class PreviewViewModel: ObservableObject {
     guard isColorAdjusting else { return }
     isColorAdjusting = false
     isEyedropping = false
-    // Keep live values; clear center if both hue and sat are identity.
-    if abs(hueShiftDegrees) <= 0.5, abs(hueSaturationAmount) <= 0.01 {
-      hueCenterDegrees = nil
-      hueShiftDegrees = 0
-      hueSaturationAmount = 0
-    }
+    hueBands = EditRecipe.HueBand.activeOnly(hueBands)
+    activeHueBandIndex = hueBands.isEmpty ? nil : hueBands.count - 1
+    reprocessCurrentEdits()
+  }
+
+  /// Clears all stacked color bands (color selector reset).
+  func resetHueBands() {
+    guard contentMode == .editableImage, isColorAdjusting else { return }
+    guard !hueBands.isEmpty || activeHueBandIndex != nil else { return }
+    hueBands = []
+    activeHueBandIndex = nil
+    isEyedropping = true
     reprocessCurrentEdits()
   }
 
   func setHueShiftDegrees(_ degrees: Double) {
-    guard contentMode == .editableImage, isColorAdjusting, hueCenterDegrees != nil else { return }
+    guard contentMode == .editableImage, isColorAdjusting else { return }
+    guard let idx = activeHueBandIndex, hueBands.indices.contains(idx) else { return }
     let next = min(max(degrees, -180), 180)
-    guard abs(next - hueShiftDegrees) > 0.001 else { return }
-    hueShiftDegrees = next
+    guard abs(next - hueBands[idx].shiftDegrees) > 0.001 else { return }
+    var bands = hueBands
+    bands[idx].shiftDegrees = next
+    hueBands = bands
     reprocessCurrentEdits()
   }
 
   func setHueSaturationAmount(_ amount: Double) {
-    guard contentMode == .editableImage, isColorAdjusting, hueCenterDegrees != nil else { return }
+    guard contentMode == .editableImage, isColorAdjusting else { return }
+    guard let idx = activeHueBandIndex, hueBands.indices.contains(idx) else { return }
     let next = min(max(amount, -1), 1)
-    guard abs(next - hueSaturationAmount) > 0.001 else { return }
-    hueSaturationAmount = next
+    guard abs(next - hueBands[idx].saturationAmount) > 0.001 else { return }
+    var bands = hueBands
+    bands[idx].saturationAmount = next
+    hueBands = bands
     reprocessCurrentEdits()
   }
 
   /// Sample hue from `processedImage` at normalized top-left image coords (0…1).
+  /// Stacks a new band when the current one already has edits; otherwise retargets it.
   func sampleHue(atNormalized point: CGPoint) {
     guard contentMode == .editableImage, isColorAdjusting else { return }
     guard let image = processedImage else { return }
     guard let hue = Self.hueDegrees(in: image, atNormalized: point) else { return }
-    hueCenterDegrees = hue
-    hueShiftDegrees = 0
-    hueSaturationAmount = 0
+
+    var bands = hueBands
+    if let idx = activeHueBandIndex, bands.indices.contains(idx) {
+      if bands[idx].isActive {
+        // Keep the adjusted band and stack a new pick on top.
+        bands.append(
+          EditRecipe.HueBand(centerDegrees: hue, shiftDegrees: 0, saturationAmount: 0)
+        )
+        activeHueBandIndex = bands.count - 1
+      } else {
+        // Retarget an unused pick instead of leaving an empty band behind.
+        bands[idx].centerDegrees = hue
+        bands[idx].shiftDegrees = 0
+        bands[idx].saturationAmount = 0
+      }
+    } else {
+      bands.append(
+        EditRecipe.HueBand(centerDegrees: hue, shiftDegrees: 0, saturationAmount: 0)
+      )
+      activeHueBandIndex = bands.count - 1
+    }
+
+    hueBands = bands
     isEyedropping = false
     reprocessCurrentEdits()
+  }
+
+  func copyEditsToClipboard() {
+    guard contentMode == .editableImage, !isCropping, !isColorAdjusting else { return }
+    let transfer = EditTransfer(
+      curvePoints: toneCurve.sortedPoints.map { EditRecipe.Point(x: $0.x, y: $0.y) },
+      rotationQuarterTurns: rotationQuarterTurns,
+      cropRect: cropRect,
+      straightenDegrees: straightenDegrees,
+      isBlackAndWhite: isBlackAndWhite,
+      hueBands: EditRecipe.HueBand.activeOnly(hueBands)
+    )
+    EditTransfer.copyToPasteboard(transfer)
+  }
+
+  func pasteEditsFromClipboard() {
+    guard contentMode == .editableImage, !isCropping, !isColorAdjusting else { return }
+    guard let transfer = EditTransfer.fromPasteboard() else { return }
+
+    suppressCurveBinding = true
+    let points = transfer.curvePoints.map { CurvePoint(x: $0.x, y: $0.y) }
+    if points.isEmpty {
+      toneCurve.reset()
+    } else {
+      toneCurve.points = points
+    }
+    suppressCurveBinding = false
+
+    rotationQuarterTurns = ImageProcessor.normalizedQuarterTurns(transfer.rotationQuarterTurns)
+    let crop = transfer.cropRect.flatMap { $0.isIdentity ? nil : $0.clamped() }
+    cropRect = crop
+    straightenDegrees = transfer.straightenDegrees
+    isBlackAndWhite = transfer.isBlackAndWhite
+    hueBands = EditRecipe.HueBand.activeOnly(transfer.hueBands)
+    activeHueBandIndex = hueBands.isEmpty ? nil : hueBands.count - 1
+
+    updateLayoutSizeFromMaster(masterURL)
+    reprocessCurrentEdits()
+    onNeedsLayout?()
   }
 
   func requestZoom(_ command: PreviewZoomCommand) {
@@ -767,22 +842,17 @@ final class PreviewViewModel: ObservableObject {
     let crop = cropRect
     let straighten = straightenDegrees
     let mono = isBlackAndWhite
-    let hueCenter = hueCenterDegrees
-    let hueShift = hueShiftDegrees
-    let hueSat = hueSaturationAmount
+    let bands = EditRecipe.HueBand.activeOnly(hueBands)
     let lut = ToneCurve(points: points).generateLUT()
     let existing = libraryEntry
 
-    let activeHue = hueCenter != nil && (abs(hueShift) > 0.5 || abs(hueSat) > 0.01)
     let recipe = EditRecipe(
       curvePoints: points.map { EditRecipe.Point(x: $0.x, y: $0.y) },
       rotationQuarterTurns: turns,
       cropRect: crop,
       straightenDegrees: straighten,
       isBlackAndWhite: mono,
-      hueCenterDegrees: activeHue ? hueCenter : nil,
-      hueShiftDegrees: activeHue ? hueShift : 0,
-      hueSaturationAmount: activeHue ? hueSat : 0,
+      hueBands: bands,
       sourcePath: finderURL.path,
       fingerprint: existing?.recipe.fingerprint ?? "",
       bookmarkData: existing?.recipe.bookmarkData
@@ -803,9 +873,7 @@ final class PreviewViewModel: ObservableObject {
         cropRect: crop,
         straightenDegrees: straighten,
         isBlackAndWhite: mono,
-        hueCenterDegrees: recipe.hueCenterDegrees,
-        hueShiftDegrees: recipe.hueShiftDegrees,
-        hueSaturationAmount: recipe.hueSaturationAmount,
+        hueBands: recipe.hueBands,
         to: finderURL
       )
     }.value
@@ -819,12 +887,9 @@ final class PreviewViewModel: ObservableObject {
     baselineCrop = crop
     baselineStraightenDegrees = straighten
     baselineBlackAndWhite = mono
-    baselineHueCenterDegrees = recipe.hueCenterDegrees
-    baselineHueShiftDegrees = recipe.hueShiftDegrees
-    baselineHueSaturationAmount = recipe.hueSaturationAmount
-    hueCenterDegrees = recipe.hueCenterDegrees
-    hueShiftDegrees = recipe.hueShiftDegrees
-    hueSaturationAmount = recipe.hueSaturationAmount
+    baselineHueBands = recipe.hueBands
+    hueBands = recipe.hueBands
+    activeHueBandIndex = hueBands.isEmpty ? nil : hueBands.count - 1
   }
 
   private func applyLibraryStateIfAvailable(for url: URL) {
@@ -861,12 +926,9 @@ final class PreviewViewModel: ObservableObject {
     baselineStraightenDegrees = straightenDegrees
     isBlackAndWhite = entry.recipe.isBlackAndWhite
     baselineBlackAndWhite = isBlackAndWhite
-    hueCenterDegrees = entry.recipe.hueCenterDegrees
-    baselineHueCenterDegrees = hueCenterDegrees
-    hueShiftDegrees = entry.recipe.hueShiftDegrees
-    baselineHueShiftDegrees = hueShiftDegrees
-    hueSaturationAmount = entry.recipe.hueSaturationAmount
-    baselineHueSaturationAmount = hueSaturationAmount
+    hueBands = entry.recipe.hueBands
+    baselineHueBands = hueBands
+    activeHueBandIndex = hueBands.isEmpty ? nil : hueBands.count - 1
     updateLayoutSizeFromMaster(masterURL)
   }
 
@@ -885,9 +947,7 @@ final class PreviewViewModel: ObservableObject {
       cropRect: isCropping ? nil : cropRect,
       straightenDegrees: straightenDegrees,
       isBlackAndWhite: isBlackAndWhite,
-      hueCenterDegrees: hueCenterDegrees,
-      hueShiftDegrees: hueShiftDegrees,
-      hueSaturationAmount: hueSaturationAmount
+      hueBands: hueBands
     )
   }
 
@@ -899,9 +959,7 @@ final class PreviewViewModel: ObservableObject {
       cropRect: nil,
       straightenDegrees: straightenDegrees,
       isBlackAndWhite: isBlackAndWhite,
-      hueCenterDegrees: hueCenterDegrees,
-      hueShiftDegrees: hueShiftDegrees,
-      hueSaturationAmount: hueSaturationAmount
+      hueBands: hueBands
     )
   }
 
@@ -920,9 +978,7 @@ final class PreviewViewModel: ObservableObject {
           cropRect: self.isCropping ? nil : self.cropRect,
           straightenDegrees: self.straightenDegrees,
           isBlackAndWhite: self.isBlackAndWhite,
-          hueCenterDegrees: self.hueCenterDegrees,
-          hueShiftDegrees: self.hueShiftDegrees,
-          hueSaturationAmount: self.hueSaturationAmount
+          hueBands: self.hueBands
         )
       }
       .store(in: &cancellables)
@@ -934,9 +990,7 @@ final class PreviewViewModel: ObservableObject {
     cropRect: EditRecipe.CropRect?,
     straightenDegrees: Double,
     isBlackAndWhite: Bool,
-    hueCenterDegrees: Double?,
-    hueShiftDegrees: Double,
-    hueSaturationAmount: Double
+    hueBands: [EditRecipe.HueBand]
   ) {
     guard contentMode == .editableImage else { return }
     processingGeneration += 1
@@ -946,9 +1000,7 @@ final class PreviewViewModel: ObservableObject {
     let crop = cropRect
     let straighten = straightenDegrees
     let mono = isBlackAndWhite
-    let hueCenter = hueCenterDegrees
-    let hueShift = hueShiftDegrees
-    let hueSat = hueSaturationAmount
+    let bands = hueBands
     let processor = self.processor
 
     Task.detached(priority: .userInitiated) {
@@ -958,9 +1010,7 @@ final class PreviewViewModel: ObservableObject {
         cropRect: crop,
         straightenDegrees: straighten,
         isBlackAndWhite: mono,
-        hueCenterDegrees: hueCenter,
-        hueShiftDegrees: hueShift,
-        hueSaturationAmount: hueSat
+        hueBands: bands
       )
       await MainActor.run {
         guard self.processingGeneration == generation else { return }
@@ -1026,19 +1076,6 @@ final class PreviewViewModel: ObservableObject {
         && abs(a.y - b.y) < 0.002
         && abs(a.width - b.width) < 0.002
         && abs(a.height - b.height) < 0.002
-    }
-  }
-
-  private static func huesEqual(_ a: Double?, _ b: Double?) -> Bool {
-    switch (a, b) {
-    case (nil, nil):
-      return true
-    case (nil, _), (_, nil):
-      return false
-    case (let a?, let b?):
-      var d = abs(a - b)
-      d = min(d, 360 - d)
-      return d < 0.5
     }
   }
 

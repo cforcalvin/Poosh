@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import AppKit
 
 struct EditRecipe: Codable, Equatable {
   struct Point: Codable, Equatable {
@@ -30,18 +31,43 @@ struct EditRecipe: Codable, Equatable {
     }
   }
 
+  /// One soft hue/saturation band. Multiple bands stack in order.
+  struct HueBand: Codable, Equatable {
+    var centerDegrees: Double
+    var shiftDegrees: Double
+    var saturationAmount: Double
+
+    var isActive: Bool {
+      abs(shiftDegrees) > 0.5 || abs(saturationAmount) > 0.01
+    }
+
+    static func activeOnly(_ bands: [HueBand]) -> [HueBand] {
+      bands.filter(\.isActive)
+    }
+
+    static func equal(_ a: [HueBand], _ b: [HueBand]) -> Bool {
+      let lhs = activeOnly(a)
+      let rhs = activeOnly(b)
+      guard lhs.count == rhs.count else { return false }
+      for (x, y) in zip(lhs, rhs) {
+        var d = abs(x.centerDegrees - y.centerDegrees)
+        d = min(d, 360 - d)
+        guard d < 0.5 else { return false }
+        guard abs(x.shiftDegrees - y.shiftDegrees) <= 0.5 else { return false }
+        guard abs(x.saturationAmount - y.saturationAmount) <= 0.01 else { return false }
+      }
+      return true
+    }
+  }
+
   var curvePoints: [Point]
   var rotationQuarterTurns: Int
   var cropRect: CropRect?
   /// Fine straighten angle in degrees (−45…45), applied after quarter turns.
   var straightenDegrees: Double
   var isBlackAndWhite: Bool
-  /// Center of the soft hue band in degrees (0…360). `nil` = no hue edit.
-  var hueCenterDegrees: Double?
-  /// Hue shift applied to the soft band around `hueCenterDegrees` (−180…180).
-  var hueShiftDegrees: Double
-  /// Saturation change for the soft band (−1…1). 0 = unchanged; −1 desaturates; +1 boosts.
-  var hueSaturationAmount: Double
+  /// Stacked soft hue bands, applied in order. Empty = no hue edit.
+  var hueBands: [HueBand]
   var sourcePath: String
   var fingerprint: String
   var bookmarkData: Data?
@@ -52,8 +78,7 @@ struct EditRecipe: Codable, Equatable {
   static let hueBandCoreFraction: Double = 0.35
 
   var hasActiveHueShift: Bool {
-    guard hueCenterDegrees != nil else { return false }
-    return abs(hueShiftDegrees) > 0.5 || abs(hueSaturationAmount) > 0.01
+    hueBands.contains(where: \.isActive)
   }
 
   enum CodingKeys: String, CodingKey {
@@ -62,6 +87,8 @@ struct EditRecipe: Codable, Equatable {
     case cropRect
     case straightenDegrees
     case isBlackAndWhite
+    case hueBands
+    // Legacy single-band keys (pre-stack recipes).
     case hueCenterDegrees
     case hueShiftDegrees
     case hueSaturationAmount
@@ -76,9 +103,7 @@ struct EditRecipe: Codable, Equatable {
     cropRect: CropRect?,
     straightenDegrees: Double = 0,
     isBlackAndWhite: Bool = false,
-    hueCenterDegrees: Double? = nil,
-    hueShiftDegrees: Double = 0,
-    hueSaturationAmount: Double = 0,
+    hueBands: [HueBand] = [],
     sourcePath: String,
     fingerprint: String,
     bookmarkData: Data?
@@ -88,9 +113,7 @@ struct EditRecipe: Codable, Equatable {
     self.cropRect = cropRect
     self.straightenDegrees = straightenDegrees
     self.isBlackAndWhite = isBlackAndWhite
-    self.hueCenterDegrees = hueCenterDegrees
-    self.hueShiftDegrees = hueShiftDegrees
-    self.hueSaturationAmount = hueSaturationAmount
+    self.hueBands = HueBand.activeOnly(hueBands)
     self.sourcePath = sourcePath
     self.fingerprint = fingerprint
     self.bookmarkData = bookmarkData
@@ -103,12 +126,42 @@ struct EditRecipe: Codable, Equatable {
     cropRect = try c.decodeIfPresent(CropRect.self, forKey: .cropRect)
     straightenDegrees = try c.decodeIfPresent(Double.self, forKey: .straightenDegrees) ?? 0
     isBlackAndWhite = try c.decodeIfPresent(Bool.self, forKey: .isBlackAndWhite) ?? false
-    hueCenterDegrees = try c.decodeIfPresent(Double.self, forKey: .hueCenterDegrees)
-    hueShiftDegrees = try c.decodeIfPresent(Double.self, forKey: .hueShiftDegrees) ?? 0
-    hueSaturationAmount = try c.decodeIfPresent(Double.self, forKey: .hueSaturationAmount) ?? 0
+    if let bands = try c.decodeIfPresent([HueBand].self, forKey: .hueBands) {
+      hueBands = HueBand.activeOnly(bands)
+    } else if let center = try c.decodeIfPresent(Double.self, forKey: .hueCenterDegrees) {
+      let shift = try c.decodeIfPresent(Double.self, forKey: .hueShiftDegrees) ?? 0
+      let sat = try c.decodeIfPresent(Double.self, forKey: .hueSaturationAmount) ?? 0
+      let band = HueBand(centerDegrees: center, shiftDegrees: shift, saturationAmount: sat)
+      hueBands = band.isActive ? [band] : []
+    } else {
+      hueBands = []
+    }
     sourcePath = try c.decode(String.self, forKey: .sourcePath)
     fingerprint = try c.decode(String.self, forKey: .fingerprint)
     bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(curvePoints, forKey: .curvePoints)
+    try c.encode(rotationQuarterTurns, forKey: .rotationQuarterTurns)
+    try c.encodeIfPresent(cropRect, forKey: .cropRect)
+    try c.encode(straightenDegrees, forKey: .straightenDegrees)
+    try c.encode(isBlackAndWhite, forKey: .isBlackAndWhite)
+    try c.encode(hueBands, forKey: .hueBands)
+    // Also write legacy single-band fields for older readers when exactly one band.
+    if hueBands.count == 1, let band = hueBands.first {
+      try c.encode(band.centerDegrees, forKey: .hueCenterDegrees)
+      try c.encode(band.shiftDegrees, forKey: .hueShiftDegrees)
+      try c.encode(band.saturationAmount, forKey: .hueSaturationAmount)
+    } else {
+      try c.encodeNil(forKey: .hueCenterDegrees)
+      try c.encode(0.0, forKey: .hueShiftDegrees)
+      try c.encode(0.0, forKey: .hueSaturationAmount)
+    }
+    try c.encode(sourcePath, forKey: .sourcePath)
+    try c.encode(fingerprint, forKey: .fingerprint)
+    try c.encodeIfPresent(bookmarkData, forKey: .bookmarkData)
   }
 
   static func identity(sourcePath: String, fingerprint: String, bookmarkData: Data?) -> EditRecipe {
@@ -118,13 +171,36 @@ struct EditRecipe: Codable, Equatable {
       cropRect: nil,
       straightenDegrees: 0,
       isBlackAndWhite: false,
-      hueCenterDegrees: nil,
-      hueShiftDegrees: 0,
-      hueSaturationAmount: 0,
+      hueBands: [],
       sourcePath: sourcePath,
       fingerprint: fingerprint,
       bookmarkData: bookmarkData
     )
+  }
+}
+
+/// Portable edits for copy/paste between images (no source path / fingerprint).
+struct EditTransfer: Codable, Equatable {
+  var curvePoints: [EditRecipe.Point]
+  var rotationQuarterTurns: Int
+  var cropRect: EditRecipe.CropRect?
+  var straightenDegrees: Double
+  var isBlackAndWhite: Bool
+  var hueBands: [EditRecipe.HueBand]
+
+  static let pasteboardType = NSPasteboard.PasteboardType("com.poosh.edits")
+
+  static func copyToPasteboard(_ transfer: EditTransfer) {
+    guard let data = try? JSONEncoder().encode(transfer) else { return }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setData(data, forType: pasteboardType)
+  }
+
+  static func fromPasteboard() -> EditTransfer? {
+    let pb = NSPasteboard.general
+    guard let data = pb.data(forType: pasteboardType) else { return nil }
+    return try? JSONDecoder().decode(EditTransfer.self, from: data)
   }
 }
 

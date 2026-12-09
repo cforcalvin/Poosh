@@ -56,6 +56,19 @@ struct ImagePanelView: View {
                 )
                 .frame(width: 120, height: 16)
 
+                if viewModel.activeHueBandCount > 1 {
+                  Text("\(viewModel.activeHueBandCount)")
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.85))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                      Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.16))
+                    )
+                    .help("Stacked color adjustments")
+                }
+
                 Text(String(format: "H%+.0f°", viewModel.hueShiftDegrees))
                   .font(.system(size: 12, weight: .semibold).monospacedDigit())
                   .foregroundStyle(Color.white.opacity(0.9))
@@ -88,6 +101,16 @@ struct ImagePanelView: View {
                 .disabled(viewModel.hueCenterDegrees == nil)
                 .help("Saturation")
 
+                Button {
+                  viewModel.resetHueBands()
+                } label: {
+                  Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .help("Reset color adjustments")
+                .disabled(viewModel.hueBands.isEmpty)
+
                 Button("Cancel") {
                   viewModel.cancelColorAdjusting()
                 }
@@ -99,7 +122,6 @@ struct ImagePanelView: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(viewModel.hueCenterDegrees == nil)
               }
               .controlSize(.regular)
 
@@ -133,6 +155,14 @@ struct ImagePanelView: View {
 
               toolbarButton(systemName: "crop", help: "Crop (C)") {
                 viewModel.beginCropping()
+              }
+
+              toolbarButton(systemName: "doc.on.doc", help: "Copy edits") {
+                viewModel.copyEditsToClipboard()
+              }
+
+              toolbarButton(systemName: "doc.on.clipboard", help: "Paste edits") {
+                viewModel.pasteEditsFromClipboard()
               }
             }
           }

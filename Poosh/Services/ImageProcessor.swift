@@ -202,9 +202,7 @@ final class ImageProcessor: @unchecked Sendable {
     cropRect: EditRecipe.CropRect? = nil,
     straightenDegrees: Double = 0,
     isBlackAndWhite: Bool = false,
-    hueCenterDegrees: Double? = nil,
-    hueShiftDegrees: Double = 0,
-    hueSaturationAmount: Double = 0
+    hueBands: [EditRecipe.HueBand] = []
   ) -> CGImage? {
     lock.lock()
     guard let sourceImage else {
@@ -236,12 +234,7 @@ final class ImageProcessor: @unchecked Sendable {
       curved = output
     }
 
-    let hued = shiftedHue(
-      curved,
-      centerDegrees: hueCenterDegrees,
-      shiftDegrees: hueShiftDegrees,
-      saturationAmount: hueSaturationAmount
-    )
+    let hued = shiftedHue(curved, bands: hueBands)
     let mono = isBlackAndWhite ? blackAndWhite(hued) : hued
     let rotatedImage = rotated(mono, quarterTurns: rotationQuarterTurns)
     let straightenedImage = straightened(rotatedImage, degrees: straightenDegrees)
@@ -255,9 +248,7 @@ final class ImageProcessor: @unchecked Sendable {
     cropRect: EditRecipe.CropRect? = nil,
     straightenDegrees: Double = 0,
     isBlackAndWhite: Bool = false,
-    hueCenterDegrees: Double? = nil,
-    hueShiftDegrees: Double = 0,
-    hueSaturationAmount: Double = 0,
+    hueBands: [EditRecipe.HueBand] = [],
     to url: URL
   ) throws {
     guard let image = applyCurve(
@@ -266,24 +257,35 @@ final class ImageProcessor: @unchecked Sendable {
       cropRect: cropRect,
       straightenDegrees: straightenDegrees,
       isBlackAndWhite: isBlackAndWhite,
-      hueCenterDegrees: hueCenterDegrees,
-      hueShiftDegrees: hueShiftDegrees,
-      hueSaturationAmount: hueSaturationAmount
+      hueBands: hueBands
     ) else {
       throw ImageProcessorError.renderFailed
     }
     try write(image: image, to: url)
   }
 
+  /// Applies soft hue/sat bands in order (each on the result of the previous).
+  private func shiftedHue(_ image: CIImage, bands: [EditRecipe.HueBand]) -> CIImage {
+    var current = image
+    for band in bands where band.isActive {
+      current = shiftedHue(
+        current,
+        centerDegrees: band.centerDegrees,
+        shiftDegrees: band.shiftDegrees,
+        saturationAmount: band.saturationAmount
+      )
+    }
+    return current
+  }
+
   /// Soft ±35° band around `centerDegrees` with a feathered outer edge;
   /// shifts hue and scales saturation by the band weight.
   private func shiftedHue(
     _ image: CIImage,
-    centerDegrees: Double?,
+    centerDegrees: Double,
     shiftDegrees: Double,
     saturationAmount: Double
   ) -> CIImage {
-    guard let center = centerDegrees else { return image }
     guard abs(shiftDegrees) > 0.5 || abs(saturationAmount) > 0.01 else { return image }
     guard let kernel = Self.hueShiftKernel else { return image }
 
@@ -291,7 +293,7 @@ final class ImageProcessor: @unchecked Sendable {
     let coreWidth = halfWidth * EditRecipe.hueBandCoreFraction
     let arguments: [Any] = [
       image,
-      Float(center),
+      Float(centerDegrees),
       Float(shiftDegrees),
       Float(saturationAmount),
       Float(halfWidth),
