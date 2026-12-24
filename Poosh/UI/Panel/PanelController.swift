@@ -24,6 +24,7 @@ final class PanelController {
   private var globalScrollMonitor: Any?
   private var localMagnifyMonitor: Any?
   private var globalMagnifyMonitor: Any?
+  private var globalGestureMonitor: Any?
   private var magnifyEventTap: CFMachPort?
   private var magnifyRunLoopSource: CFRunLoopSource?
   private var didPromptAccessibility = false
@@ -33,6 +34,7 @@ final class PanelController {
   private var zoomActivationObserver: NSObjectProtocol?
   private static weak var zoomHotKeyOwner: PanelController?
   private static weak var magnifyTapOwner: PanelController?
+  private static var magnifyTapListenOnly = false
   private var finderSelectionTimer: Timer?
   private var previousKeyStates: [CGKeyCode: Bool] = [:]
   private var isFollowingSelection = false
@@ -665,6 +667,8 @@ final class PanelController {
       let mouse = NSEvent.mouseLocation
       DispatchQueue.main.async {
         guard let self else { return }
+        // The CGEvent tap already pans while it is installed.
+        guard self.magnifyEventTap == nil else { return }
         _ = self.handleTrackpadScrollCaptured(
           deltaX: dx,
           deltaY: dy,
@@ -689,7 +693,24 @@ final class PanelController {
       let mouse = NSEvent.mouseLocation
       DispatchQueue.main.async {
         guard let self else { return }
+        // Listen-only taps still deliver the gesture here; the tap already zoomed.
+        guard self.magnifyEventTap == nil else { return }
         self.handleTrackpadMagnifyCaptured(magnification: mag, mouseLocation: mouse)
+      }
+    }
+
+    // Trackpad pinch often arrives as a gesture packet, not NSEventTypeMagnify.
+    // If the CGEvent tap cannot be created, this is the remaining zoom path.
+    globalGestureMonitor = NSEvent.addGlobalMonitorForEvents(matching: .gesture) { [weak self] event in
+      guard let cgEvent = event.cgEvent else { return }
+      let kind = cgEvent.getIntegerValueField(CGEventField(rawValue: 110)!)
+      let zoom = CGFloat(cgEvent.getDoubleValueField(CGEventField(rawValue: 113)!))
+      guard kind == 8 || abs(zoom) > 0.0001 else { return }
+      guard abs(zoom) > 0.0001 else { return }
+      let mouse = NSEvent.mouseLocation
+      DispatchQueue.main.async {
+        guard let self, self.magnifyEventTap == nil else { return }
+        self.handleTrackpadMagnifyCaptured(magnification: zoom, mouseLocation: mouse)
       }
     }
 
@@ -905,12 +926,59 @@ final class PanelController {
       | CGEventMask(1 << magnifyType.rawValue)
       | CGEventMask(1 << CGEventType.scrollWheel.rawValue)
 
-    // Prefer HID-level tap so trackpad packets are visible even when Finder is key.
-    let tapLocation: CGEventTapLocation = .cghidEventTap
+    let trusted = AXIsProcessTrusted()
+    let listenAccess = CGPreflightListenEventAccess()
+    lastTrustedAccess = trusted
+    lastListenAccess = listenAccess
+    Self.logger.info("Trackpad tap install trusted=\(trusted) listen=\(listenAccess)")
+
+    // defaultTap can swallow Finder's pinch, but it requires Accessibility.
+    // listenOnly still sees the gesture with Input Monitoring alone, so pinch
+    // can zoom even when Accessibility is stale after a rebuild.
+    if listenAccess {
+      if trusted, attachTrackpadEventTap(location: .cghidEventTap, options: .defaultTap, mask: mask) {
+        Self.logger.info("Installed HID trackpad CGEvent tap")
+      } else if attachTrackpadEventTap(location: .cghidEventTap, options: .listenOnly, mask: mask) {
+        Self.logger.info("Installed listen-only HID trackpad CGEvent tap")
+      }
+    }
+    if magnifyEventTap == nil {
+      if trusted, attachTrackpadEventTap(location: .cgSessionEventTap, options: .defaultTap, mask: mask) {
+        Self.logger.info("Installed session trackpad CGEvent tap")
+      } else if listenAccess, attachTrackpadEventTap(location: .cgSessionEventTap, options: .listenOnly, mask: mask) {
+        Self.logger.info("Installed listen-only session trackpad CGEvent tap")
+      } else {
+        Self.logger.error("Trackpad tap failed; trusted=\(trusted) listen=\(listenAccess)")
+      }
+    }
+
+    promptForTrackpadPermissionsIfNeeded(trusted: trusted, listenAccess: listenAccess)
+    if magnifyEventTap == nil, trusted, listenAccess, !didPromptStaleTrackpadTap {
+      didPromptStaleTrackpadTap = true
+      Self.logger.error("Trackpad tap failed even though Accessibility and Input Monitoring look granted")
+      DispatchQueue.main.async {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+          NSWorkspace.shared.open(url)
+        }
+      }
+    }
+    // Keep retrying while the preview is open: stale TCC can report grants
+    // even though tapCreate still returns nil, and pinch stays dead until a tap exists.
+    if magnifyEventTap == nil || !trusted || !listenAccess {
+      startEventTapPermissionPolling()
+    }
+  }
+
+  @discardableResult
+  private func attachTrackpadEventTap(
+    location: CGEventTapLocation,
+    options: CGEventTapOptions,
+    mask: CGEventMask
+  ) -> Bool {
     guard let tap = CGEvent.tapCreate(
-      tap: tapLocation,
+      tap: location,
       place: .headInsertEventTap,
-      options: .defaultTap,
+      options: options,
       eventsOfInterest: mask,
       callback: { _, type, cgEvent, _ -> Unmanaged<CGEvent>? in
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -920,26 +988,34 @@ final class PanelController {
           return Unmanaged.passUnretained(cgEvent)
         }
 
-        return PanelController.trackpadCGEventCallback(type, cgEvent)
+        let handled = PanelController.trackpadCGEventCallback(type, cgEvent)
+        // Listen-only taps cannot swallow events; always pass the original through.
+        if PanelController.magnifyTapListenOnly {
+          return Unmanaged.passUnretained(cgEvent)
+        }
+        return handled
       },
       userInfo: nil
     ) else {
-      // Fallback to session tap if HID tap is unavailable.
-      Self.logger.error("HID trackpad tap failed; trying session tap")
-      installTrackpadSessionEventTap(mask: mask)
-      return
+      return false
     }
+    Self.magnifyTapListenOnly = (options == .listenOnly)
+    attachTrackpadEventTap(tap)
+    return true
+  }
 
+  private func attachTrackpadEventTap(_ tap: CFMachPort) {
     magnifyEventTap = tap
     magnifyRunLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
     if let magnifyRunLoopSource {
       CFRunLoopAddSource(CFRunLoopGetMain(), magnifyRunLoopSource, .commonModes)
     }
     CGEvent.tapEnable(tap: tap, enable: true)
+  }
+
+  private func promptForTrackpadPermissionsIfNeeded(trusted: Bool, listenAccess: Bool) {
     // CGEvent taps need Accessibility (and Input Monitoring for the HID tap).
     // Finder stays key, so pinch is intercepted via the tap while the cursor is over the panel.
-    let trusted = AXIsProcessTrusted()
-    let listenAccess = CGPreflightListenEventAccess()
     if !listenAccess {
       if !didPromptListenEvent {
         didPromptListenEvent = true
@@ -950,7 +1026,6 @@ final class PanelController {
           }
         }
       }
-      startEventTapPermissionPolling()
     }
     if !trusted {
       if !didPromptAccessibility {
@@ -964,16 +1039,17 @@ final class PanelController {
           }
         }
       }
-      startEventTapPermissionPolling()
     }
-    Self.logger.info("Installed HID trackpad CGEvent tap")
   }
 
   private var accessibilityPollTimer: Timer?
+  private var lastTrustedAccess = false
+  private var lastListenAccess = false
+  private var didPromptStaleTrackpadTap = false
 
   private func startEventTapPermissionPolling() {
     accessibilityPollTimer?.invalidate()
-    accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
+    accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
       guard let self else {
         timer.invalidate()
         return
@@ -981,42 +1057,21 @@ final class PanelController {
       guard self.imagePanel?.isVisible == true else { return }
       let trusted = AXIsProcessTrusted()
       let listenOK = CGPreflightListenEventAccess()
-      // Reinstall once Accessibility is granted (session tap); HID tap also needs Input Monitoring.
-      if trusted {
-        timer.invalidate()
-        self.accessibilityPollTimer = nil
+      // Reinstall when grants change, and keep retrying while no tap exists.
+      // Stopping after Accessibility alone left a deaf tap in place.
+      if self.magnifyEventTap == nil
+          || trusted != self.lastTrustedAccess
+          || listenOK != self.lastListenAccess {
         self.uninstallMagnifyEventTap()
         self.installTrackpadEventTap()
       }
-    }
-  }
-
-  private func installTrackpadSessionEventTap(mask: CGEventMask) {
-    guard let tap = CGEvent.tapCreate(
-      tap: .cgSessionEventTap,
-      place: .headInsertEventTap,
-      options: .defaultTap,
-      eventsOfInterest: mask,
-      callback: { _, type, cgEvent, _ -> Unmanaged<CGEvent>? in
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-          if let tap = PanelController.magnifyTapOwner?.magnifyEventTap {
-            CGEvent.tapEnable(tap: tap, enable: true)
-          }
-          return Unmanaged.passUnretained(cgEvent)
+      if self.magnifyEventTap != nil && trusted && listenOK {
+        timer.invalidate()
+        if self.accessibilityPollTimer === timer {
+          self.accessibilityPollTimer = nil
         }
-        return PanelController.trackpadCGEventCallback(type, cgEvent)
-      },
-      userInfo: nil
-    ) else {
-      Self.logger.error("Session trackpad tap also failed")
-      return
+      }
     }
-    magnifyEventTap = tap
-    magnifyRunLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-    if let magnifyRunLoopSource {
-      CFRunLoopAddSource(CFRunLoopGetMain(), magnifyRunLoopSource, .commonModes)
-    }
-    CGEvent.tapEnable(tap: tap, enable: true)
   }
 
   private func uninstallMagnifyEventTap() {
@@ -1030,6 +1085,7 @@ final class PanelController {
     magnifyEventTap = nil
     if Self.magnifyTapOwner === self {
       Self.magnifyTapOwner = nil
+      Self.magnifyTapListenOnly = false
     }
   }
 
@@ -1325,6 +1381,10 @@ final class PanelController {
     if let globalMagnifyMonitor {
       NSEvent.removeMonitor(globalMagnifyMonitor)
       self.globalMagnifyMonitor = nil
+    }
+    if let globalGestureMonitor {
+      NSEvent.removeMonitor(globalGestureMonitor)
+      self.globalGestureMonitor = nil
     }
   }
 
