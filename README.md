@@ -20,6 +20,10 @@ A lightweight macOS image previewer for Finder — Quick Look–style browsing w
 - Rotate left / right before saving
 - Supports JPEG, PNG, HEIC, and WebP
 
+## What's new in 1.6.1
+
+- **Pinch zoom** — restore trackpad pinch while Finder stays frontmost
+
 ## What's new in 1.6.0
 
 - **Stacked color adjusts** — pick a color, tweak it, then pick another; bands accumulate instead of replacing
